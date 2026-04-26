@@ -2,7 +2,10 @@
 // flat ext4 filesystem images suitable for use as Firecracker drives.
 //
 // Pulling flattens all OCI layers into a single merged filesystem, then writes
-// an ext4 image via mkfs.ext4 and a loop mount. Root privileges are required.
+// an ext4 image using "mkfs.ext4 -d <dir>" (e2fsprogs ≥ 1.43). That flag
+// populates the image directly from a directory without requiring a loop device
+// or mount syscall, so no CAP_SYS_ADMIN is needed beyond what mkfs.ext4 itself
+// requires for file ownership.
 //
 // The Go binary compiles fully statically (CGO_ENABLED=0). The only runtime
 // dependency is mkfs.ext4 from the e2fsprogs package.
@@ -13,7 +16,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,8 +23,10 @@ import (
 
 	"github.com/google/go-containerregistry/pkg/crane"
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
-	"golang.org/x/sys/unix"
 )
+
+// kernelLabel is the Docker image label that declares the required kernel version.
+const kernelLabel = "dev.firestarter.kernel"
 
 // Rootfs is an ext4 image file extracted from a Docker image.
 type Rootfs struct {
@@ -30,6 +34,9 @@ type Rootfs struct {
 	Path string
 	// Size is the total size of the image file in bytes.
 	Size int64
+	// KernelVersion is the value of the dev.firestarter.kernel Docker label,
+	// or empty if the image does not declare a preferred kernel.
+	KernelVersion string
 }
 
 // Puller pulls Docker images and writes ext4 rootfs images to a directory.
@@ -59,6 +66,12 @@ func (p *Puller) Pull(ctx context.Context, ref string) (*Rootfs, error) {
 		return nil, fmt.Errorf("pull %s: %w", ref, err)
 	}
 
+	// Read the kernel label before extracting layers.
+	kernelVersion := ""
+	if cfg, err := img.ConfigFile(); err == nil && cfg.Config.Labels != nil {
+		kernelVersion = cfg.Config.Labels[kernelLabel]
+	}
+
 	tmpDir, err := os.MkdirTemp("", "firestarter-extract-*")
 	if err != nil {
 		return nil, err
@@ -86,7 +99,7 @@ func (p *Puller) Pull(ctx context.Context, ref string) (*Rootfs, error) {
 		return nil, fmt.Errorf("create ext4 image: %w", err)
 	}
 
-	return &Rootfs{Path: outPath, Size: imgSize}, nil
+	return &Rootfs{Path: outPath, Size: imgSize, KernelVersion: kernelVersion}, nil
 }
 
 // extractTar extracts the tar stream r into dest, handling regular files,
@@ -157,36 +170,17 @@ func writeFile(path string, r io.Reader, mode os.FileMode) error {
 // makeExt4 creates an ext4 image at outPath of the given size, populated with
 // the contents of srcDir.
 //
-// External dependency: mkfs.ext4 (e2fsprogs). All other operations (sparse
-// file creation, loop device setup, mount, copy, unmount) use pure Go or
-// syscalls, keeping the binary statically compilable.
+// Uses "mkfs.ext4 -d srcDir" (e2fsprogs ≥ 1.43) which writes the filesystem
+// image directly from a directory tree. No loop device or mount syscall needed.
 func makeExt4(srcDir, outPath string, size int64) error {
 	if err := createSparseFile(outPath, size); err != nil {
 		return err
 	}
-
-	if out, err := exec.Command("mkfs.ext4", "-F", "-L", "rootfs", outPath).CombinedOutput(); err != nil {
+	out, err := exec.Command("mkfs.ext4", "-F", "-L", "rootfs", "-d", srcDir, outPath).CombinedOutput()
+	if err != nil {
 		return fmt.Errorf("mkfs.ext4: %w\n%s", err, strings.TrimSpace(string(out)))
 	}
-
-	loopDev, detach, err := attachLoop(outPath)
-	if err != nil {
-		return fmt.Errorf("attach loop: %w", err)
-	}
-	defer detach()
-
-	mnt, err := os.MkdirTemp("", "firestarter-mnt-*")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(mnt)
-
-	if err := unix.Mount(loopDev, mnt, "ext4", unix.MS_NOATIME, ""); err != nil {
-		return fmt.Errorf("mount: %w", err)
-	}
-	defer unix.Unmount(mnt, 0) //nolint:errcheck
-
-	return copyDir(srcDir, mnt)
+	return nil
 }
 
 // createSparseFile creates a sparse file at path of exactly size bytes.
@@ -197,114 +191,6 @@ func createSparseFile(path string, size int64) error {
 	}
 	defer f.Close()
 	return f.Truncate(size)
-}
-
-// attachLoop attaches imagePath to a free loop device and returns the device
-// path and a detach function that releases it.
-func attachLoop(imagePath string) (string, func(), error) {
-	ctrl, err := os.Open("/dev/loop-control")
-	if err != nil {
-		return "", nil, fmt.Errorf("open loop-control: %w", err)
-	}
-	defer ctrl.Close()
-
-	// LOOP_CTL_GET_FREE returns the index of the next available loop device.
-	n, err := unix.IoctlRetInt(int(ctrl.Fd()), unix.LOOP_CTL_GET_FREE)
-	if err != nil {
-		return "", nil, fmt.Errorf("LOOP_CTL_GET_FREE: %w", err)
-	}
-
-	loopPath := fmt.Sprintf("/dev/loop%d", n)
-
-	img, err := os.Open(imagePath)
-	if err != nil {
-		return "", nil, err
-	}
-	defer img.Close()
-
-	loop, err := os.OpenFile(loopPath, os.O_RDWR, 0)
-	if err != nil {
-		return "", nil, err
-	}
-	defer loop.Close()
-
-	if err := unix.IoctlSetInt(int(loop.Fd()), unix.LOOP_SET_FD, int(img.Fd())); err != nil {
-		return "", nil, fmt.Errorf("LOOP_SET_FD: %w", err)
-	}
-
-	detach := func() {
-		lf, err := os.OpenFile(loopPath, os.O_RDWR, 0)
-		if err == nil {
-			unix.IoctlSetInt(int(lf.Fd()), unix.LOOP_CLR_FD, 0) //nolint:errcheck
-			lf.Close()
-		}
-	}
-
-	return loopPath, detach, nil
-}
-
-// copyDir recursively copies the contents of src into dst, preserving
-// permissions, ownership, and symlinks.
-func copyDir(src, dst string) error {
-	return filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-
-		rel, err := filepath.Rel(src, path)
-		if err != nil {
-			return err
-		}
-		target := filepath.Join(dst, rel)
-
-		info, err := d.Info()
-		if err != nil {
-			return err
-		}
-
-		switch {
-		case info.Mode()&fs.ModeSymlink != 0:
-			linkTarget, err := os.Readlink(path)
-			if err != nil {
-				return err
-			}
-			os.Remove(target)
-			return os.Symlink(linkTarget, target)
-
-		case d.IsDir():
-			return os.MkdirAll(target, info.Mode())
-
-		default:
-			return copyFileWithMeta(path, target, info)
-		}
-	})
-}
-
-// copyFileWithMeta copies a regular file and applies the source permissions and ownership.
-func copyFileWithMeta(src, dst string, info fs.FileInfo) error {
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, info.Mode())
-	if err != nil {
-		return err
-	}
-
-	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
-		return err
-	}
-	if err := out.Close(); err != nil {
-		return err
-	}
-
-	if stat, ok := info.Sys().(*unix.Stat_t); ok {
-		return os.Lchown(dst, int(stat.Uid), int(stat.Gid))
-	}
-	return nil
 }
 
 // dirSize returns the total size in bytes of all regular files under path.
