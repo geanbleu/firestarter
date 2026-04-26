@@ -32,7 +32,7 @@ import (
 const kernelLabel = "dev.firestarter.kernel"
 
 // agentGuestPath is where the guest-agent binary is placed inside the rootfs.
-const agentGuestPath = "/sbin/firestarter-agent"
+const agentGuestPath = "/sbin/init"
 
 // Rootfs is an ext4 image file extracted from a Docker image.
 type Rootfs struct {
