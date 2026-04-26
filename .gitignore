@@ -1,0 +1,17 @@
+# Binaries
+firestarter
+*.exe
+*.dll
+*.so
+*.dylib
+
+# Test cache and coverage
+*.test
+*.out
+coverage.html
+
+# Editor
+.idea/
+.vscode/
+*.swp
+*.swo
