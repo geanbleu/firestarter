@@ -7,9 +7,11 @@
 package network
 
 import (
+	"encoding/binary"
 	"fmt"
 	"net"
 	"os"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
@@ -153,6 +155,55 @@ func addToBridge(tap, bridge string) error {
 // removeFromBridge detaches tap from bridge.
 func removeFromBridge(tap, bridge string) error {
 	return bridgeIf(tap, bridge, siocBrDelIf)
+}
+
+// SetAddr assigns an IPv4 address in CIDR notation to the named interface.
+// Equivalent to "ip addr add <cidr> dev <name>".
+func (m *Manager) SetAddr(name, cidr string) error {
+	ip, ipnet, err := net.ParseCIDR(cidr)
+	if err != nil {
+		return fmt.Errorf("parse cidr %s: %w", cidr, err)
+	}
+	ones, _ := ipnet.Mask.Size()
+	iface, err := net.InterfaceByName(name)
+	if err != nil {
+		return fmt.Errorf("interface %s: %w", name, err)
+	}
+
+	sock, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_RAW|unix.SOCK_CLOEXEC, unix.NETLINK_ROUTE)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(sock)
+
+	ifm := unix.IfAddrmsg{
+		Family:    unix.AF_INET,
+		Prefixlen: uint8(ones),
+		Index:     uint32(iface.Index),
+	}
+	ip4 := ip.To4()
+	attrs := append(netlinkAttr(unix.IFA_LOCAL, ip4), netlinkAttr(unix.IFA_ADDRESS, ip4)...)
+	ifmBytes := (*[unix.SizeofIfAddrmsg]byte)(unsafe.Pointer(&ifm))[:]
+	payload := append(ifmBytes, attrs...)
+
+	hdr := unix.NlMsghdr{
+		Len:   uint32(unix.SizeofNlMsghdr + len(payload)),
+		Type:  unix.RTM_NEWADDR,
+		Flags: unix.NLM_F_REQUEST | unix.NLM_F_CREATE | unix.NLM_F_REPLACE,
+		Seq:   1,
+	}
+	hdrBytes := (*[unix.SizeofNlMsghdr]byte)(unsafe.Pointer(&hdr))[:]
+	_, err = unix.Write(sock, append(hdrBytes, payload...))
+	return err
+}
+
+func netlinkAttr(typ uint16, data []byte) []byte {
+	l := unix.SizeofRtAttr + len(data)
+	b := make([]byte, l)
+	binary.LittleEndian.PutUint16(b[0:], uint16(l))
+	binary.LittleEndian.PutUint16(b[2:], typ)
+	copy(b[unix.SizeofRtAttr:], data)
+	return b
 }
 
 // bridgeIf issues a SIOCBRADDIF or SIOCBRDELIF ioctl on bridge to attach or

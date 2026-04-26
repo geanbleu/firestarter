@@ -49,21 +49,33 @@ func (m *Manager) Restore(ctx context.Context, cfg Config, snap *Snapshot) (*VM,
 	}
 	os.Remove(cfg.SocketPath)
 
+	master, slave, err := openPTY()
+	if err != nil {
+		return nil, fmt.Errorf("open pty: %w", err)
+	}
+
 	cmd := spawnCmd(ctx, cfg)
+	cmd.Stdin = slave
+	cmd.Stdout = slave
+
 	if err := cmd.Start(); err != nil {
+		master.Close()
+		slave.Close()
 		return nil, fmt.Errorf("spawn firecracker: %w", err)
 	}
+	slave.Close()
 
 	if err := waitSocket(ctx, cfg.SocketPath); err != nil {
 		cmd.Process.Kill()
 		cmd.Wait()
+		master.Close()
 		return nil, fmt.Errorf("socket not ready: %w", err)
 	}
 
-	v := newVM(cfg, cmd)
+	v := newVM(cfg, cmd, master)
 	go v.watch()
 
-	err := v.client.LoadSnapshot(ctx, &firego.SnapshotLoadParams{
+	err = v.client.LoadSnapshot(ctx, &firego.SnapshotLoadParams{
 		SnapshotPath: snap.StatePath,
 		MemBackend: &firego.MemoryBackend{
 			BackendType: firego.MemoryBackendFile,
