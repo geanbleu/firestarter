@@ -7,6 +7,9 @@
 // or mount syscall, so no CAP_SYS_ADMIN is needed beyond what mkfs.ext4 itself
 // requires for file ownership.
 //
+// The guest-agent binary is embedded in the firestarter binary at compile time
+// and injected into every extracted rootfs at /sbin/firestarter-agent.
+//
 // The Go binary compiles fully statically (CGO_ENABLED=0). The only runtime
 // dependency is mkfs.ext4 from the e2fsprogs package.
 package image
@@ -28,6 +31,9 @@ import (
 // kernelLabel is the Docker image label that declares the required kernel version.
 const kernelLabel = "dev.firestarter.kernel"
 
+// agentGuestPath is where the guest-agent binary is placed inside the rootfs.
+const agentGuestPath = "/sbin/firestarter-agent"
+
 // Rootfs is an ext4 image file extracted from a Docker image.
 type Rootfs struct {
 	// Path is the host path to the ext4 image file.
@@ -37,6 +43,12 @@ type Rootfs struct {
 	// KernelVersion is the value of the dev.firestarter.kernel Docker label,
 	// or empty if the image does not declare a preferred kernel.
 	KernelVersion string
+	// Entrypoint is the Docker image ENTRYPOINT + CMD concatenated.
+	Entrypoint []string
+	// Env is the Docker image ENV list ("KEY=VALUE").
+	Env []string
+	// Workdir is the Docker image WORKDIR.
+	Workdir string
 }
 
 // Puller pulls Docker images and writes ext4 rootfs images to a directory.
@@ -52,10 +64,9 @@ func NewPuller(outputDir string) *Puller {
 }
 
 // Pull pulls the Docker image identified by ref (e.g. "ubuntu:22.04"),
-// merges its layers into a single filesystem, and writes a flat ext4 image
-// to OutputDir. It returns a Rootfs describing the resulting file.
-//
-// Pull requires root privileges to set up the loop device during image creation.
+// merges its layers into a single filesystem, injects the guest-agent, and
+// writes a flat ext4 image to OutputDir. It returns a Rootfs describing the
+// resulting file, including the image's original entrypoint, env, and workdir.
 func (p *Puller) Pull(ctx context.Context, ref string) (*Rootfs, error) {
 	if err := os.MkdirAll(p.OutputDir, 0o755); err != nil {
 		return nil, fmt.Errorf("create output dir: %w", err)
@@ -66,10 +77,15 @@ func (p *Puller) Pull(ctx context.Context, ref string) (*Rootfs, error) {
 		return nil, fmt.Errorf("pull %s: %w", ref, err)
 	}
 
-	// Read the kernel label before extracting layers.
-	kernelVersion := ""
-	if cfg, err := img.ConfigFile(); err == nil && cfg.Config.Labels != nil {
-		kernelVersion = cfg.Config.Labels[kernelLabel]
+	// Read metadata from the image config before extracting layers.
+	rootfs := &Rootfs{}
+	if cfg, err := img.ConfigFile(); err == nil {
+		if cfg.Config.Labels != nil {
+			rootfs.KernelVersion = cfg.Config.Labels[kernelLabel]
+		}
+		rootfs.Entrypoint = append(cfg.Config.Entrypoint, cfg.Config.Cmd...)
+		rootfs.Env = cfg.Config.Env
+		rootfs.Workdir = cfg.Config.WorkingDir
 	}
 
 	tmpDir, err := os.MkdirTemp("", "firestarter-extract-*")
@@ -83,6 +99,10 @@ func (p *Puller) Pull(ctx context.Context, ref string) (*Rootfs, error) {
 
 	if err := extractTar(rc, tmpDir); err != nil {
 		return nil, fmt.Errorf("extract %s: %w", ref, err)
+	}
+
+	if err := injectAgent(tmpDir); err != nil {
+		return nil, fmt.Errorf("inject agent: %w", err)
 	}
 
 	used, err := dirSize(tmpDir)
@@ -99,7 +119,19 @@ func (p *Puller) Pull(ctx context.Context, ref string) (*Rootfs, error) {
 		return nil, fmt.Errorf("create ext4 image: %w", err)
 	}
 
-	return &Rootfs{Path: outPath, Size: imgSize, KernelVersion: kernelVersion}, nil
+	rootfs.Path = outPath
+	rootfs.Size = imgSize
+	return rootfs, nil
+}
+
+// injectAgent writes the embedded guest-agent binary into the rootfs at
+// /sbin/firestarter-agent with executable permissions.
+func injectAgent(rootfsDir string) error {
+	dst := filepath.Join(rootfsDir, agentGuestPath)
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(dst, agentBinary, 0o755)
 }
 
 // extractTar extracts the tar stream r into dest, handling regular files,
