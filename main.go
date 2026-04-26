@@ -16,10 +16,11 @@ import (
 func main() {
 	run := flag.NewFlagSet("run", flag.ExitOnError)
 	runImage := run.String("image", "", "Docker image reference (e.g. ubuntu:22.04)")
+	runID := run.String("id", "", "VM identifier (derived from image name if empty)")
 	runKernel := run.String("kernel", "/var/lib/firestarter/vmlinux", "Path to the kernel image")
-	runSocket := run.String("socket", "/run/firecracker.sock", "Firecracker Unix socket path")
 	runVcpus := run.Int("vcpus", 1, "Number of vCPUs")
 	runMem := run.Int("mem", 256, "Guest memory in MiB")
+	runRootfsDir := run.String("rootfs-dir", "/var/lib/firestarter/rootfs", "Directory for rootfs images")
 
 	if len(os.Args) < 2 {
 		fmt.Fprintln(os.Stderr, "usage: firestarter <command> [flags]")
@@ -35,7 +36,11 @@ func main() {
 			run.Usage()
 			os.Exit(1)
 		}
-		if err := cmdRun(context.Background(), *runSocket, *runImage, *runKernel, *runVcpus, *runMem); err != nil {
+		id := *runID
+		if id == "" {
+			id = sanitizeID(*runImage)
+		}
+		if err := cmdRun(context.Background(), id, *runImage, *runKernel, *runRootfsDir, *runVcpus, *runMem); err != nil {
 			log.Fatal(err)
 		}
 	default:
@@ -44,27 +49,33 @@ func main() {
 	}
 }
 
-func cmdRun(ctx context.Context, socket, imageRef, kernelPath string, vcpus, memMib int) error {
-	puller := image.NewPuller("/var/lib/firestarter/rootfs")
+func cmdRun(ctx context.Context, id, imageRef, kernelPath, rootfsDir string, vcpus, memMib int) error {
+	puller := image.NewPuller(rootfsDir)
 	netManager := network.NewManager()
 	vmManager := vm.NewManager()
 
-	log.Printf("pulling image %s...", imageRef)
+	log.Printf("pulling %s...", imageRef)
 	rootfs, err := puller.Pull(ctx, imageRef)
 	if err != nil {
 		return fmt.Errorf("pull image: %w", err)
 	}
+	log.Printf("rootfs ready: %s (%.1f MiB)", rootfs.Path, float64(rootfs.Size)/(1<<20))
 
-	log.Println("creating TAP interface...")
-	tap, err := netManager.Create("tap0", "")
+	tapName := "tap-" + id
+	log.Printf("creating TAP interface %s...", tapName)
+	tap, err := netManager.Create(tapName, "")
 	if err != nil {
 		return fmt.Errorf("create tap: %w", err)
 	}
-	defer netManager.Delete(tap)
+	defer func() {
+		if err := netManager.Delete(tap); err != nil {
+			log.Printf("warning: delete tap %s: %v", tap.Name, err)
+		}
+	}()
 
-	log.Println("starting VM...")
+	log.Printf("starting VM %s...", id)
 	v, err := vmManager.Start(ctx, vm.Config{
-		SocketPath: socket,
+		ID:         id,
 		KernelPath: kernelPath,
 		RootfsPath: rootfs.Path,
 		TapDevice:  tap.Name,
@@ -75,6 +86,23 @@ func cmdRun(ctx context.Context, socket, imageRef, kernelPath string, vcpus, mem
 		return fmt.Errorf("start VM: %w", err)
 	}
 
-	log.Printf("VM started (state=%s)", v.State())
+	log.Printf("VM %s running (state=%s)", id, v.State())
 	return nil
+}
+
+// sanitizeID converts an image reference into a valid VM identifier.
+// "ubuntu:22.04" → "ubuntu-22.04"
+func sanitizeID(ref string) string {
+	r := make([]byte, 0, len(ref))
+	for _, c := range []byte(ref) {
+		switch {
+		case c >= 'a' && c <= 'z', c >= '0' && c <= '9', c == '-':
+			r = append(r, c)
+		case c >= 'A' && c <= 'Z':
+			r = append(r, c+32)
+		default:
+			r = append(r, '-')
+		}
+	}
+	return string(r)
 }
