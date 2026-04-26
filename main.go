@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"time"
 
 	"github.com/geanbleu/firestarter/internal/image"
 	"github.com/geanbleu/firestarter/internal/network"
@@ -21,6 +22,7 @@ func main() {
 	runVcpus := run.Int("vcpus", 1, "Number of vCPUs")
 	runMem := run.Int("mem", 256, "Guest memory in MiB")
 	runRootfsDir := run.String("rootfs-dir", "/var/lib/firestarter/rootfs", "Directory for rootfs images")
+	runIdle := run.Duration("idle-timeout", 0, "Pause VM after this idle duration (e.g. 5m). 0 disables auto-pause.")
 
 	if len(os.Args) < 2 {
 		fmt.Fprintln(os.Stderr, "usage: firestarter <command> [flags]")
@@ -40,7 +42,7 @@ func main() {
 		if id == "" {
 			id = sanitizeID(*runImage)
 		}
-		if err := cmdRun(context.Background(), id, *runImage, *runKernel, *runRootfsDir, *runVcpus, *runMem); err != nil {
+		if err := cmdRun(context.Background(), id, *runImage, *runKernel, *runRootfsDir, *runVcpus, *runMem, *runIdle); err != nil {
 			log.Fatal(err)
 		}
 	default:
@@ -49,10 +51,16 @@ func main() {
 	}
 }
 
-func cmdRun(ctx context.Context, id, imageRef, kernelPath, rootfsDir string, vcpus, memMib int) error {
+func cmdRun(ctx context.Context, id, imageRef, kernelPath, rootfsDir string, vcpus, memMib int, idleTimeout time.Duration) error {
 	puller := image.NewPuller(rootfsDir)
 	netManager := network.NewManager()
-	vmManager := vm.NewManager()
+
+	var opts []vm.Option
+	if idleTimeout > 0 {
+		opts = append(opts, vm.WithIdleTimeout(idleTimeout))
+	}
+	vmManager := vm.NewManager(opts...)
+	defer vmManager.Close()
 
 	log.Printf("pulling %s...", imageRef)
 	rootfs, err := puller.Pull(ctx, imageRef)

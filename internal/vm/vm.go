@@ -3,6 +3,13 @@
 // Each VM is backed by an independent firecracker process with its own Unix
 // socket. The Manager spawns and tracks these processes, configures each VM
 // via the firego client, and handles graceful shutdown.
+//
+// # Idle auto-pause
+//
+// When a Manager is created with [WithIdleTimeout], a background goroutine
+// periodically pauses VMs that have had no activity for longer than the
+// configured duration. Call [Manager.Touch] to signal activity and
+// automatically resume an idle-paused VM.
 package vm
 
 import (
@@ -58,12 +65,16 @@ type VM struct {
 	client *firego.Client
 	cmd    *exec.Cmd
 	// done is closed by the background watch goroutine when the process exits.
-	done chan struct{}
-	mu   sync.Mutex
-	state State
+	done         chan struct{}
+	mu           sync.Mutex
+	state        State
+	lastActivity time.Time
+	// idlePaused is true when the VM was paused by the idle monitor rather
+	// than by an explicit Pause call. Touch resets this flag and resumes the VM.
+	idlePaused bool
 }
 
-// State returns the current state of the VM.
+// State returns the current observed state of the VM.
 func (v *VM) State() State {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -88,6 +99,7 @@ func (v *VM) Resume(ctx context.Context) error {
 	}
 	v.mu.Lock()
 	v.state = StateRunning
+	v.idlePaused = false
 	v.mu.Unlock()
 	return nil
 }
@@ -95,48 +107,65 @@ func (v *VM) Resume(ctx context.Context) error {
 // Client returns the underlying firego client for direct API access.
 func (v *VM) Client() *firego.Client { return v.client }
 
+// ─── Manager ─────────────────────────────────────────────────────────────────
+
+// Option configures a Manager.
+type Option func(*Manager)
+
+// WithIdleTimeout enables the idle monitor. VMs that have been running without
+// activity for longer than d are automatically paused. Calling [Manager.Touch]
+// resets the timer and resumes any idle-paused VM.
+func WithIdleTimeout(d time.Duration) Option {
+	return func(m *Manager) { m.idleTimeout = d }
+}
+
 // Manager creates and tracks MicroVM instances.
 // All methods are safe for concurrent use.
 type Manager struct {
-	mu  sync.Mutex
-	vms map[string]*VM
+	mu          sync.Mutex
+	vms         map[string]*VM
+	idleTimeout time.Duration
+	stopIdle    chan struct{}
 }
 
-// NewManager creates a Manager.
-func NewManager() *Manager {
-	return &Manager{vms: make(map[string]*VM)}
+// NewManager creates a Manager. Pass [WithIdleTimeout] to enable auto-pause.
+func NewManager(opts ...Option) *Manager {
+	m := &Manager{
+		vms:      make(map[string]*VM),
+		stopIdle: make(chan struct{}),
+	}
+	for _, o := range opts {
+		o(m)
+	}
+	if m.idleTimeout > 0 {
+		go m.idleMonitor()
+	}
+	return m
 }
 
-// Start spawns a Firecracker process, configures the VM from cfg, and boots it.
-// It blocks until the VM is running or an error occurs.
+// Close stops the idle monitor goroutine. Call it when the Manager is no
+// longer needed.
+func (m *Manager) Close() {
+	select {
+	case <-m.stopIdle:
+	default:
+		close(m.stopIdle)
+	}
+}
+
+// Start spawns a Firecracker process, configures the VM from cfg, and boots
+// it. It blocks until the VM is running or an error occurs.
 //
 // The firecracker binary must be in PATH. Root privileges are required.
 func (m *Manager) Start(ctx context.Context, cfg Config) (*VM, error) {
-	if cfg.ID == "" {
-		return nil, fmt.Errorf("VM ID is required")
-	}
-	if cfg.SocketPath == "" {
-		cfg.SocketPath = filepath.Join("/run/firestarter", cfg.ID+".sock")
-	}
-	if cfg.VcpuCount == 0 {
-		cfg.VcpuCount = 1
-	}
-	if cfg.MemSizeMib == 0 {
-		cfg.MemSizeMib = 256
-	}
+	cfg = applyDefaults(cfg)
 
 	if err := os.MkdirAll(filepath.Dir(cfg.SocketPath), 0o700); err != nil {
 		return nil, fmt.Errorf("create socket dir: %w", err)
 	}
 	os.Remove(cfg.SocketPath)
 
-	cmd := exec.CommandContext(ctx, "firecracker",
-		"--api-sock", cfg.SocketPath,
-		"--id", cfg.ID,
-	)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-
+	cmd := spawnCmd(ctx, cfg)
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("spawn firecracker: %w", err)
 	}
@@ -147,41 +176,31 @@ func (m *Manager) Start(ctx context.Context, cfg Config) (*VM, error) {
 		return nil, fmt.Errorf("socket not ready: %w", err)
 	}
 
-	vm := &VM{
-		cfg:    cfg,
-		client: firego.New(cfg.SocketPath),
-		cmd:    cmd,
-		done:   make(chan struct{}),
-		state:  StateStarting,
-	}
-	go vm.watch()
+	v := newVM(cfg, cmd)
+	go v.watch()
 
-	if err := vm.configure(ctx); err != nil {
-		vm.kill()
+	if err := v.configure(ctx); err != nil {
+		v.kill()
 		return nil, fmt.Errorf("configure: %w", err)
 	}
-
-	if err := vm.client.StartInstance(ctx); err != nil {
-		vm.kill()
+	if err := v.client.StartInstance(ctx); err != nil {
+		v.kill()
 		return nil, fmt.Errorf("start instance: %w", err)
 	}
 
-	vm.mu.Lock()
-	vm.state = StateRunning
-	vm.mu.Unlock()
+	v.mu.Lock()
+	v.state = StateRunning
+	v.mu.Unlock()
 
-	m.mu.Lock()
-	m.vms[cfg.ID] = vm
-	m.mu.Unlock()
-
-	return vm, nil
+	m.register(v)
+	return v, nil
 }
 
 // Stop shuts down a VM. It first sends Ctrl+Alt+Del for a graceful shutdown,
 // then force-kills the process after a 5-second timeout.
 func (m *Manager) Stop(ctx context.Context, id string) error {
 	m.mu.Lock()
-	vm, ok := m.vms[id]
+	v, ok := m.vms[id]
 	if ok {
 		delete(m.vms, id)
 	}
@@ -191,14 +210,13 @@ func (m *Manager) Stop(ctx context.Context, id string) error {
 		return fmt.Errorf("VM %s not found", id)
 	}
 
-	// Request a graceful guest shutdown.
-	_ = vm.client.SendCtrlAltDel(ctx)
+	_ = v.client.SendCtrlAltDel(ctx)
 
 	select {
-	case <-vm.done:
+	case <-v.done:
 	case <-time.After(5 * time.Second):
-		vm.cmd.Process.Kill()
-		<-vm.done
+		v.cmd.Process.Kill()
+		<-v.done
 	}
 
 	return nil
@@ -222,7 +240,129 @@ func (m *Manager) List() []string {
 	return ids
 }
 
-// configure applies the full pre-boot configuration to the VM via the firego client.
+// Touch signals activity for a VM, resetting its idle timer. If the VM was
+// paused by the idle monitor, it is automatically resumed.
+func (m *Manager) Touch(id string) {
+	m.mu.Lock()
+	v := m.vms[id]
+	m.mu.Unlock()
+	if v == nil {
+		return
+	}
+
+	v.mu.Lock()
+	wasIdlePaused := v.idlePaused
+	v.lastActivity = time.Now()
+	v.idlePaused = false
+	v.mu.Unlock()
+
+	if wasIdlePaused {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := v.client.ResumeVM(ctx); err == nil {
+			v.mu.Lock()
+			v.state = StateRunning
+			v.mu.Unlock()
+		}
+	}
+}
+
+// ─── Idle monitor ─────────────────────────────────────────────────────────────
+
+func (m *Manager) idleMonitor() {
+	tick := time.NewTicker(m.idleTimeout / 2)
+	defer tick.Stop()
+
+	for {
+		select {
+		case <-m.stopIdle:
+			return
+		case now := <-tick.C:
+			m.pauseIdleVMs(now)
+		}
+	}
+}
+
+func (m *Manager) pauseIdleVMs(now time.Time) {
+	m.mu.Lock()
+	vms := make([]*VM, 0, len(m.vms))
+	for _, v := range m.vms {
+		vms = append(vms, v)
+	}
+	m.mu.Unlock()
+
+	for _, v := range vms {
+		if !isIdle(v, now, m.idleTimeout) {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := v.client.PauseVM(ctx); err == nil {
+			v.mu.Lock()
+			v.state = StatePaused
+			v.idlePaused = true
+			v.mu.Unlock()
+		}
+		cancel()
+	}
+}
+
+// isIdle reports whether v should be paused for inactivity.
+// Extracted for unit testing without a live Firecracker process.
+func isIdle(v *VM, now time.Time, timeout time.Duration) bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.state == StateRunning && now.Sub(v.lastActivity) > timeout
+}
+
+// ─── Internal helpers ─────────────────────────────────────────────────────────
+
+func applyDefaults(cfg Config) Config {
+	if cfg.ID == "" {
+		panic("VM ID is required")
+	}
+	if cfg.SocketPath == "" {
+		cfg.SocketPath = defaultSocketPath(cfg.ID)
+	}
+	if cfg.VcpuCount == 0 {
+		cfg.VcpuCount = 1
+	}
+	if cfg.MemSizeMib == 0 {
+		cfg.MemSizeMib = 256
+	}
+	return cfg
+}
+
+func defaultSocketPath(id string) string {
+	return filepath.Join("/run/firestarter", id+".sock")
+}
+
+func spawnCmd(ctx context.Context, cfg Config) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, "firecracker",
+		"--api-sock", cfg.SocketPath,
+		"--id", cfg.ID,
+	)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	return cmd
+}
+
+func newVM(cfg Config, cmd *exec.Cmd) *VM {
+	return &VM{
+		cfg:          cfg,
+		client:       firego.New(cfg.SocketPath),
+		cmd:          cmd,
+		done:         make(chan struct{}),
+		state:        StateStarting,
+		lastActivity: time.Now(),
+	}
+}
+
+func (m *Manager) register(v *VM) {
+	m.mu.Lock()
+	m.vms[v.cfg.ID] = v
+	m.mu.Unlock()
+}
+
 func (v *VM) configure(ctx context.Context) error {
 	bootArgs := v.cfg.BootArgs
 	if bootArgs == "" {
